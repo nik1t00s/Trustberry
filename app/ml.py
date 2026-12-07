@@ -29,7 +29,7 @@ from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardSc
 from .dataio import load_records, normalize_records
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from .paths import ROOT as BASE_DIR
 MODEL_PATH = BASE_DIR / "models" / "review_model.joblib"
 METRICS_PATH = BASE_DIR / "models" / "metrics.json"
 
@@ -68,58 +68,6 @@ LEGIT_HINTS = [
 ]
 
 
-def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
-    rename_map = {
-        "nmId": "product_id",
-        "productValuation": "rating",
-        "text": "review_text",
-        "answer": "seller_answer",
-        "label": "fake_label",
-    }
-    df = df.rename(columns=rename_map).copy()
-
-    for col in ALL_COLUMNS:
-        if col not in df.columns:
-            df[col] = None
-
-    return df[ALL_COLUMNS]
-
-
-
-def clean_text(text: Any) -> str:
-    if text is None or (isinstance(text, float) and pd.isna(text)):
-        return ""
-    text = str(text).lower().strip()
-    text = re.sub(r"\s+", " ", text)
-    return text
-
-
-
-def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
-    work = df.copy()
-    for col in ["review_text", "seller_answer", "color"]:
-        work[col] = work[col].apply(clean_text)
-
-    original_text = work["review_text"].fillna("")
-    work["review_length"] = original_text.apply(lambda x: len(str(x).split()))
-    work["exclamation_count"] = original_text.apply(lambda x: str(x).count("!"))
-    work["digit_count"] = original_text.apply(lambda x: sum(ch.isdigit() for ch in str(x)))
-    work["uppercase_ratio"] = original_text.apply(_uppercase_ratio)
-    work["rating"] = pd.to_numeric(work["rating"], errors="coerce")
-    work["product_id"] = pd.to_numeric(work["product_id"], errors="coerce")
-    return work
-
-
-
-def _uppercase_ratio(text: Any) -> float:
-    s = str(text)
-    letters = [ch for ch in s if ch.isalpha()]
-    if not letters:
-        return 0.0
-    return sum(ch.isupper() for ch in letters) / len(letters)
-
-
-
 def weak_label_rule(review_text: str, rating: Any) -> int:
     text = clean_text(review_text)
     score = 0
@@ -141,22 +89,13 @@ def weak_label_rule(review_text: str, rating: Any) -> int:
     return 1 if score >= 2 else 0
 
 
-
 def ensure_labels(df: pd.DataFrame) -> pd.DataFrame:
     work = df.copy()
-    if work["fake_label"].isna().all():
-        work["fake_label"] = work.apply(
-            lambda row: weak_label_rule(row.get("review_text"), row.get("rating")), axis=1
-        )
-    else:
-        work["fake_label"] = pd.to_numeric(work["fake_label"], errors="coerce")
-        unlabeled_mask = work["fake_label"].isna()
-        work.loc[unlabeled_mask, "fake_label"] = work.loc[unlabeled_mask].apply(
-            lambda row: weak_label_rule(row.get("review_text"), row.get("rating")), axis=1
-        )
-    work["fake_label"] = work["fake_label"].astype(int)
+    values = pd.to_numeric(work["fake_label"], errors="coerce")
+    if not values.isin([0, 1]).all():
+        raise ValueError("Нужны явные метки 0/1. Выполните ручную разметку перед обучением.")
+    work["fake_label"] = values.astype(int)
     return work
-
 
 
 def load_dataset(path: Path) -> pd.DataFrame:
@@ -173,7 +112,6 @@ def load_dataset(path: Path) -> pd.DataFrame:
     return df
 
 
-
 class TextSelector:
     def __init__(self, colname: str):
         self.colname = colname
@@ -182,169 +120,7 @@ class TextSelector:
         return self
 
     def transform(self, X):
-        return X[self.colname].fillna("")
-
-
-
-def build_pipeline() -> Pipeline:
-    preprocessor = ColumnTransformer(
-        transformers=[
-            (
-                "review_text_tfidf",
-                Pipeline([
-                    ("select", TextSelector("review_text")),
-                    ("tfidf", TfidfVectorizer(max_features=3000, ngram_range=(1, 2))),
-                ]),
-                ["review_text", "seller_answer", "color", "rating", "review_length", "exclamation_count", "uppercase_ratio", "digit_count"],
-            ),
-            (
-                "seller_answer_tfidf",
-                Pipeline([
-                    ("select", TextSelector("seller_answer")),
-                    ("tfidf", TfidfVectorizer(max_features=1000, ngram_range=(1, 2))),
-                ]),
-                ["review_text", "seller_answer", "color", "rating", "review_length", "exclamation_count", "uppercase_ratio", "digit_count"],
-            ),
-            (
-                "color_ohe",
-                Pipeline([
-                    ("imputer", SimpleImputer(strategy="constant", fill_value="unknown")),
-                    ("ohe", OneHotEncoder(handle_unknown="ignore")),
-                ]),
-                ["color"],
-            ),
-            (
-                "num",
-                Pipeline([
-                    ("imputer", SimpleImputer(strategy="median")),
-                    ("scaler", StandardScaler(with_mean=False)),
-                ]),
-                NUM_COLUMNS,
-            ),
-        ],
-        remainder="drop",
-    )
-
-    model = LogisticRegression(max_iter=1000, class_weight="balanced")
-    return Pipeline([
-        ("preprocessor", preprocessor),
-        ("classifier", model),
-    ])
-
-
-
-def train_model(df: pd.DataFrame) -> Tuple[Pipeline, Dict[str, Any]]:
-    if len(df) < 4:
-        raise ValueError("Для обучения нужно минимум 4 непустых отзыва.")
-    if df["fake_label"].nunique() < 2:
-        raise ValueError("Для обучения нужны отзывы минимум двух классов fake_label.")
-
-    train_df, test_df = train_test_split(
-        df,
-        test_size=0.25,
-        random_state=42,
-        stratify=df["fake_label"] if df["fake_label"].nunique() > 1 else None,
-    )
-
-    X_train = train_df[["review_text", "seller_answer", "color", "rating", "review_length", "exclamation_count", "uppercase_ratio", "digit_count"]]
-    y_train = train_df["fake_label"]
-    X_test = test_df[["review_text", "seller_answer", "color", "rating", "review_length", "exclamation_count", "uppercase_ratio", "digit_count"]]
-    y_test = test_df["fake_label"]
-
-    pipeline = build_pipeline()
-    pipeline.fit(X_train, y_train)
-
-    preds = pipeline.predict(X_test)
-    probs = pipeline.predict_proba(X_test)[:, 1]
-
-    metrics = {
-        "accuracy": round(float(accuracy_score(y_test, preds)), 4),
-        "precision": round(float(precision_score(y_test, preds, zero_division=0)), 4),
-        "recall": round(float(recall_score(y_test, preds, zero_division=0)), 4),
-        "f1": round(float(f1_score(y_test, preds, zero_division=0)), 4),
-        "classification_report": classification_report(y_test, preds, zero_division=0, output_dict=True),
-        "train_size": int(len(train_df)),
-        "test_size": int(len(test_df)),
-        "positive_rate_test": round(float(y_test.mean()), 4),
-        "avg_probability_fake": round(float(probs.mean()), 4),
-    }
-
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, MODEL_PATH)
-    with open(METRICS_PATH, "w", encoding="utf-8") as f:
-        json.dump(metrics, f, ensure_ascii=False, indent=2)
-
-    return pipeline, metrics
-
-
-
-def load_model() -> Pipeline:
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError("Модель еще не обучена")
-    return joblib.load(MODEL_PATH)
-
-
-
-def predict_one(model: Pipeline, payload: Dict[str, Any]) -> Dict[str, Any]:
-    df = pd.DataFrame([
-        {
-            "product_id": payload.get("product_id"),
-            "rating": payload.get("rating"),
-            "color": payload.get("color"),
-            "review_text": payload.get("review_text"),
-            "seller_answer": payload.get("seller_answer"),
-            "fake_label": 0,
-        }
-    ])
-    df = engineer_features(df)
-    X = df[["review_text", "seller_answer", "color", "rating", "review_length", "exclamation_count", "uppercase_ratio", "digit_count"]]
-    pred = int(model.predict(X)[0])
-    prob = float(model.predict_proba(X)[0, 1])
-    return {
-        "prediction": pred,
-        "label": "Мошеннический" if pred == 1 else "Легитимный",
-        "probability_fake": round(prob, 4),
-    }
-
-
-def predict_dataset(model: Pipeline, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    df = pd.DataFrame(
-        [
-            {
-                "product_id": row.get("nmId") or row.get("product_id"),
-                "rating": row.get("productValuation") or row.get("rating"),
-                "color": row.get("color"),
-                "review_text": row.get("text") or row.get("review_text"),
-                "seller_answer": row.get("answer") or row.get("seller_answer"),
-                "fake_label": row.get("fake_label", 0) or 0,
-            }
-            for row in rows
-        ]
-    )
-    df = engineer_features(df)
-    X = df[
-        [
-            "review_text",
-            "seller_answer",
-            "color",
-            "rating",
-            "review_length",
-            "exclamation_count",
-            "uppercase_ratio",
-            "digit_count",
-        ]
-    ]
-    predictions = model.predict(X)
-    probabilities = model.predict_proba(X)[:, 1]
-
-    return [
-        {
-            **row,
-            "predicted_label": int(pred),
-            "predicted_proba": round(float(prob), 4),
-        }
-        for row, pred, prob in zip(rows, predictions, probabilities, strict=False)
-    ]
+        return X[self.colname].fillna("").map(lambda value: str(value) if re.search(r"[\w]{2}", str(value)) else "пустойтекст")
 
 
 FEATURE_COLUMNS = [
@@ -372,22 +148,6 @@ MODEL_VERSION_PREFIX = "review_model"
 TEXT_TFIDF_MAX_FEATURES = 12000
 TEXT_CHAR_TFIDF_MAX_FEATURES = 8000
 ANSWER_TFIDF_MAX_FEATURES = 4000
-
-
-def build_model_version() -> str:
-    return f"{MODEL_VERSION_PREFIX}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-
-
-def get_model_version() -> str:
-    if METRICS_PATH.exists():
-        try:
-            payload = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
-            version = payload.get("model_version")
-            if version:
-                return str(version)
-        except (json.JSONDecodeError, OSError):
-            pass
-    return f"{MODEL_VERSION_PREFIX}_untrained"
 
 
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -548,99 +308,10 @@ def load_prediction_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     return df
 
 
-def train_model(df: pd.DataFrame) -> Tuple[Pipeline, Dict[str, Any]]:
-    if len(df) < 4:
-        raise ValueError("Для обучения нужно минимум 4 размеченные записи.")
-    if df["fake_label"].nunique() < 2:
-        raise ValueError("Для обучения нужны записи обоих классов: fake_label = 0 и fake_label = 1.")
-
-    positive_rate = float(df["fake_label"].mean())
-    class_balance = {
-        "label_0": int((df["fake_label"] == 0).sum()),
-        "label_1": int((df["fake_label"] == 1).sum()),
-    }
-    stratify = df["fake_label"] if min(class_balance.values()) > 1 else None
-    test_size = 0.25 if len(df) >= 8 else 0.5
-
-    train_df, test_df = train_test_split(
-        df,
-        test_size=test_size,
-        random_state=42,
-        stratify=stratify,
-    )
-
-    X_train = train_df[FEATURE_COLUMNS]
-    y_train = train_df["fake_label"]
-    X_test = test_df[FEATURE_COLUMNS]
-    y_test = test_df["fake_label"]
-
-    pipeline = build_pipeline()
-    pipeline.fit(X_train, y_train)
-
-    predictions = pipeline.predict(X_test)
-    probabilities = pipeline.predict_proba(X_test)[:, 1]
-
-    roc_auc: float | None
-    try:
-        roc_auc = round(float(roc_auc_score(y_test, probabilities)), 4)
-    except ValueError:
-        roc_auc = None
-
-    confusion = confusion_matrix(y_test, predictions, labels=[0, 1])
-    model_version = build_model_version()
-    metrics = {
-        "model_version": model_version,
-        "accuracy": round(float(accuracy_score(y_test, predictions)), 4),
-        "precision": round(float(precision_score(y_test, predictions, zero_division=0)), 4),
-        "recall": round(float(recall_score(y_test, predictions, zero_division=0)), 4),
-        "f1": round(float(f1_score(y_test, predictions, zero_division=0)), 4),
-        "roc_auc": roc_auc,
-        "confusion_matrix": confusion.tolist(),
-        "classification_report": classification_report(y_test, predictions, zero_division=0, output_dict=True),
-        "total_records": int(len(df)),
-        "train_size": int(len(train_df)),
-        "test_size": int(len(test_df)),
-        "positive_rate": round(positive_rate, 4),
-        "class_balance": class_balance,
-        "avg_probability_fake": round(float(probabilities.mean()), 4),
-    }
-
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, MODEL_PATH)
-    with METRICS_PATH.open("w", encoding="utf-8") as file:
-        json.dump(metrics, file, ensure_ascii=False, indent=2)
-
-    return pipeline, metrics
-
-
 def load_model() -> Pipeline:
-    if not MODEL_PATH.exists():
+    if not active_model_path().exists():
         raise FileNotFoundError("Обученная модель не найдена. Сначала выполните обучение.")
-    return joblib.load(MODEL_PATH)
-
-
-def predict_one(model: Pipeline, payload: Dict[str, Any]) -> Dict[str, Any]:
-    df = pd.DataFrame(
-        [
-            {
-                "product_id": payload.get("product_id"),
-                "rating": payload.get("rating"),
-                "color": payload.get("color"),
-                "review_text": payload.get("review_text"),
-                "seller_answer": payload.get("seller_answer"),
-                "fake_label": 0,
-            }
-        ]
-    )
-    df = engineer_features(df)
-    probability = float(model.predict_proba(df[FEATURE_COLUMNS])[0, 1])
-    prediction = int(threshold_predict([probability], get_decision_threshold(model))[0])
-    return {
-        "prediction": prediction,
-        "label": "Мошеннический" if prediction == 1 else "Не мошеннический",
-        "probability_fake": round(probability, 4),
-        "model_version": get_model_version(),
-    }
+    return joblib.load(active_model_path())
 
 
 def predict_dataset(model: Pipeline, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -689,10 +360,11 @@ def build_model_version(model_type: str) -> str:
 
 
 def load_metrics_payload() -> dict[str, Any] | None:
-    if not METRICS_PATH.exists():
+    path = active_model_path().parent / "metrics.json" if (MODEL_PATH.parent / "active.json").exists() else METRICS_PATH
+    if not path.exists():
         return None
     try:
-        return json.loads(METRICS_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
 
@@ -748,7 +420,7 @@ def build_preprocessor() -> ColumnTransformer:
                             TfidfVectorizer(
                                 max_features=TEXT_TFIDF_MAX_FEATURES,
                                 ngram_range=(1, 2),
-                                min_df=2,
+                                min_df=1,
                                 sublinear_tf=True,
                             ),
                         ),
@@ -767,7 +439,7 @@ def build_preprocessor() -> ColumnTransformer:
                                 max_features=TEXT_CHAR_TFIDF_MAX_FEATURES,
                                 analyzer="char_wb",
                                 ngram_range=(3, 5),
-                                min_df=2,
+                                min_df=1,
                                 sublinear_tf=True,
                             ),
                         ),
@@ -811,7 +483,9 @@ def split_training_data(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, p
         "label_0": int((df["fake_label"] == 0).sum()),
         "label_1": int((df["fake_label"] == 1).sum()),
     }
-    stratify = df["fake_label"] if min(class_balance.values()) > 1 else None
+    if min(class_balance.values()) < 2:
+        raise ValueError("Для честной проверки нужны минимум две разные записи каждого класса.")
+    stratify = df["fake_label"]
     test_size = 0.25 if len(df) >= 8 else 0.5
 
     train_df, test_df = train_test_split(
@@ -1137,6 +811,10 @@ def train_model(
     model_type: str = "logistic_regression",
     training_speed: str = "fast",
 ) -> tuple[Pipeline, dict[str, Any]]:
+    if mode not in {"single", "compare"} or training_speed not in {"fast", "tuned"}:
+        raise ValueError("Некорректные параметры обучения.")
+    if mode == "single" and training_speed == "tuned" and model_type != "xgboost":
+        raise ValueError("Подбор параметров доступен только для XGBoost.")
     if mode == "compare":
         return train_and_compare_models(df, source_file=source_file, training_speed=training_speed)
 
@@ -1159,10 +837,28 @@ def train_model(
     }
 
 
+def active_model_path() -> Path:
+    pointer = MODEL_PATH.parent / 'active.json'
+    if not pointer.is_file():
+        return MODEL_PATH
+    name = json.loads(pointer.read_text(encoding='utf-8'))['generation']
+    if not re.fullmatch(r'gen_[0-9a-f]{32}', name):
+        raise ValueError('Повреждён указатель модели. Исходная модель сохранена.')
+    return MODEL_PATH.parent / name / 'model.joblib'
+
+
 def save_trained_model(pipeline: Pipeline, metrics_payload: dict[str, Any]) -> None:
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, MODEL_PATH)
-    METRICS_PATH.write_text(json.dumps(metrics_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # A single atomic pointer switches the model and its metrics together.
+    from uuid import uuid4
+    import os
+    generation = 'gen_' + uuid4().hex
+    directory = MODEL_PATH.parent / generation
+    directory.mkdir(parents=True)
+    joblib.dump(pipeline, directory / 'model.joblib')
+    (directory / 'metrics.json').write_text(json.dumps(metrics_payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    pointer = MODEL_PATH.parent / ('active_' + uuid4().hex + '.tmp')
+    pointer.write_text(json.dumps({'generation': generation}), encoding='utf-8')
+    os.replace(pointer, MODEL_PATH.parent / 'active.json')
 
 
 def predict_one(model: Pipeline, payload: Dict[str, Any]) -> Dict[str, Any]:

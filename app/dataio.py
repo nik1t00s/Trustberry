@@ -11,11 +11,11 @@ except ImportError:  # pragma: no cover
     zstd = None
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from .paths import ROOT as BASE_DIR
 EXPORTS_DIR = BASE_DIR / "data" / "exports"
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-SUPPORTED_EXTENSIONS = {".json", ".jsonl", ".txt", ".jl"}
+SUPPORTED_EXTENSIONS = {".csv", ".json", ".jsonl", ".txt", ".jl"}
 REQUIRED_SOURCE_FIELDS = {"text"}
 OPTIONAL_REVIEW_FIELDS = [
     "nmId",
@@ -84,13 +84,29 @@ def read_zst_dataset(path: Path) -> list[dict[str, Any]]:
     if zstd is None:
         raise ValueError("Для чтения .json.zst нужен установленный пакет zstandard.")
     with path.open("rb") as file:
-        text = zstd.ZstdDecompressor().stream_reader(file).read().decode("utf-8")
+        with zstd.ZstdDecompressor().stream_reader(file) as reader:
+            raw = reader.read(64 * 1024 * 1024 + 1)
+            if len(raw) > 64 * 1024 * 1024:
+                raise ValueError("Распакованный файл больше 64 МБ.")
+            text = raw.decode("utf-8")
     return parse_json_stream(text)
 
 
 def load_records(path: Path) -> list[dict[str, Any]]:
     suffixes = [suffix.lower() for suffix in path.suffixes]
-    if suffixes[-2:] == [".json", ".zst"]:
+    if path.stat().st_size > 32 * 1024 * 1024:
+        raise ValueError("Файл больше 32 МБ.")
+    if path.suffix.lower() == ".csv":
+        import csv
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            sample = stream.read(8192)
+            stream.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+            except csv.Error:
+                dialect = csv.excel
+            records = list(csv.DictReader(stream, dialect=dialect))
+    elif suffixes[-2:] == [".json", ".zst"]:
         records = read_zst_dataset(path)
     elif suffixes and suffixes[-1] in {".json", ".jsonl", ".txt", ".jl"}:
         records = read_text_dataset(path)
@@ -124,17 +140,6 @@ def normalize_record(record: dict[str, Any], source_index: int) -> dict[str, Any
     return normalized
 
 
-def normalize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for index, record in enumerate(records):
-        if not isinstance(record, dict):
-            continue
-        normalized.append(normalize_record(record, index))
-    if not normalized:
-        raise ValueError("После нормализации не осталось корректных записей.")
-    return normalized
-
-
 def save_jsonl(path: Path, records: list[dict[str, Any]], append: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append else "w"
@@ -147,7 +152,11 @@ def save_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     import pandas as pd
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(path, index=False)
+    def neutralize(value):
+        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r')):
+            return "'" + value
+        return value
+    pd.DataFrame([{key: neutralize(value) for key, value in row.items()} for row in rows]).to_csv(path, index=False, encoding='utf-8-sig')
 
 
 def to_text(value: Any) -> str:
@@ -302,7 +311,8 @@ def validate_training_records(
             filtered_empty_text += 1
             continue
 
-        label = safe_int(record.get("fake_label"))
+        raw_label = str(record.get("fake_label", "")).strip()
+        label = int(raw_label) if raw_label in {"0", "1"} else None
         if label not in {0, 1}:
             filtered_invalid_label += 1
             continue
@@ -312,6 +322,20 @@ def validate_training_records(
 
     if deduplicate:
         valid, duplicate_info = deduplicate_records(valid)
+        if duplicate_info["conflicting_duplicate_count"]:
+            raise ValueError("Один идентификатор содержит противоречивые записи. Исправьте набор.")
+        seen_text = {}
+        unique_text = []
+        for record in valid:
+            key = ' '.join(record['text'].casefold().split())
+            if key in seen_text:
+                if seen_text[key] != record['fake_label']:
+                    raise ValueError('Одинаковый текст имеет противоречивые метки. Исправьте разметку.')
+                duplicate_info['duplicate_count'] += 1
+                continue
+            seen_text[key] = record['fake_label']
+            unique_text.append(record)
+        valid = unique_text
     else:
         duplicate_info = {
             "deduplicated_by": None,

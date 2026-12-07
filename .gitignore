@@ -29,3 +29,15 @@ data/exports/*_predictions.jsonl
 data/labeling_sessions/label_*/
 data/uploads/sample_reviews*.json
 *.tmp
+
+# React migration: generated runtime and private data
+.build-env/
+node_modules/
+frontend/dist/
+dist/
+build/
+test-results/
+playwright-report/
+*.lnk
+data/
+models/

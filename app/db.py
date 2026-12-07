@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from .paths import ROOT as BASE_DIR
 DEFAULT_DB_PATH = BASE_DIR / "data" / "reviews.db"
 FALLBACK_DB_PATH = Path(tempfile.gettempdir()) / "trustberry" / "reviews.db"
 
@@ -17,15 +17,19 @@ def resolve_db_path() -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    FALLBACK_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    return FALLBACK_DB_PATH
+    if os.getenv('TRUSTBERRY_HOME'):
+        return DEFAULT_DB_PATH
+    # Keep the exact database used by 1.x if it already exists; never silently split history.
+    if FALLBACK_DB_PATH.is_file():
+        return FALLBACK_DB_PATH
+    return DEFAULT_DB_PATH
 
 
 DB_PATH = resolve_db_path()
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
